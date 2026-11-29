@@ -11,14 +11,38 @@ interface MatchFaceResponse {
     message?: string;
 }
 
+function parseWorkMode(rawMode: unknown): "REMOTE" | "OFFICE" {
+    if (typeof rawMode === "string" && rawMode.trim().toUpperCase() === "OFFICE") {
+        return "OFFICE";
+    }
+    return "REMOTE";
+}
+
+function parseCoord(rawValue: unknown, fallback: number | null): number | null {
+    if (rawValue === undefined || rawValue === null || rawValue === "") {
+        return fallback;
+    }
+    const parsed = Number(rawValue);
+    return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function parseLocationLabel(rawLabel: unknown): string | null {
+    if (typeof rawLabel === "string" && rawLabel.trim().length > 0) {
+        return rawLabel.trim();
+    }
+    return null;
+}
+
 // POST /api/attendance/check-in - Record an employee attendance log
 export const checkIn = async (req: Request, res: Response): Promise<void> => {
     try {
         const {
             employeeCode,
             userId,
+            workMode,
             latitude,
             longitude,
+            locationLabel,
             confidenceScore,
             status,
             isOfflineSync,
@@ -33,7 +57,6 @@ export const checkIn = async (req: Request, res: Response): Promise<void> => {
             return;
         }
 
-        // Look up the user by userId or employeeCode
         const user = await prisma.user.findFirst({
             where: userId ? { id: userId } : { employeeCode },
         });
@@ -48,12 +71,18 @@ export const checkIn = async (req: Request, res: Response): Promise<void> => {
 
         const validStatuses = ["VERIFIED", "FLAGGED", "OFFLINE_QUEUED"] as const;
         const resolvedStatus = validStatuses.includes(status) ? status : "VERIFIED";
+        const resolvedWorkMode = parseWorkMode(workMode);
+        const resolvedLat = parseCoord(latitude, null);
+        const resolvedLng = parseCoord(longitude, null);
+        const resolvedLabel = parseLocationLabel(locationLabel);
 
         const log = await prisma.attendanceLog.create({
             data: {
                 userId: user.id,
-                latitude: typeof latitude === "number" ? latitude : null,
-                longitude: typeof longitude === "number" ? longitude : null,
+                workMode: resolvedWorkMode,
+                latitude: resolvedLat,
+                longitude: resolvedLng,
+                locationLabel: resolvedLabel,
                 confidenceScore: typeof confidenceScore === "number" ? confidenceScore : null,
                 status: resolvedStatus,
                 isOfflineSync: Boolean(isOfflineSync),
@@ -117,10 +146,12 @@ export const getAttendanceLogs = async (_req: Request, res: Response): Promise<v
 
 export async function verifyCheckIn(req: Request, res: Response) {
     try {
-        const { employeeCode, latitude, longitude } = req.body as {
+        const { employeeCode, workMode, latitude, longitude, locationLabel } = req.body as {
             employeeCode?: string;
+            workMode?: string;
             latitude?: string | number;
             longitude?: string | number;
+            locationLabel?: string;
         };
 
         if (!employeeCode) {
@@ -188,7 +219,6 @@ export async function verifyCheckIn(req: Request, res: Response) {
                     : 0;
             attendanceStatus = matchResult.matched ? "VERIFIED" : "FLAGGED";
         } else {
-            // Fallback to face check if no reference embedding is enrolled yet
             const formData = new FormData();
             const blob = new Blob([new Uint8Array(req.file.buffer)], {
                 type: req.file.mimetype || "image/jpeg",
@@ -232,16 +262,18 @@ export async function verifyCheckIn(req: Request, res: Response) {
             };
         }
 
-        const parsedLat =
-            latitude !== undefined && latitude !== "" ? Number(latitude) : 6.7951;
-        const parsedLng =
-            longitude !== undefined && longitude !== "" ? Number(longitude) : 79.9009;
+        const resolvedWorkMode = parseWorkMode(workMode);
+        const resolvedLat = parseCoord(latitude, 6.7951);
+        const resolvedLng = parseCoord(longitude, 79.9009);
+        const resolvedLabel = parseLocationLabel(locationLabel);
 
         const log = await prisma.attendanceLog.create({
             data: {
                 userId: user.id,
-                latitude: Number.isFinite(parsedLat) ? parsedLat : null,
-                longitude: Number.isFinite(parsedLng) ? parsedLng : null,
+                workMode: resolvedWorkMode,
+                latitude: resolvedLat,
+                longitude: resolvedLng,
+                locationLabel: resolvedLabel,
                 confidenceScore,
                 status: attendanceStatus,
                 isOfflineSync: false,

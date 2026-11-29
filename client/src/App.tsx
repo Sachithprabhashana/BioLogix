@@ -1,81 +1,34 @@
-import { type FormEvent, useCallback, useEffect, useState } from 'react'
-import { WebcamCapture } from './components/WebcamCapture'
-
-const OFFLINE_QUEUE_KEY = 'biologix_offline_queue_v1'
-const AUTH_TOKEN_KEY = 'biologix_auth_token_v1'
-const AUTH_USER_KEY = 'biologix_auth_user_v1'
-
-interface User {
-  id: string
-  employeeCode: string
-  fullName: string
-  email: string
-  role: 'ADMIN' | 'EMPLOYEE'
-  biometricHash?: string | null
-}
-
-interface AttendanceRecord {
-  id: string
-  userId: string
-  checkInTime: string
-  checkOutTime?: string | null
-  totalHours?: number | null
-  latitude: number | null
-  longitude: number | null
-  confidenceScore: number | null
-  status: string
-  isOfflineSync: boolean
-  user?: {
-    employeeCode: string
-    fullName: string
-    email: string
-  }
-}
-
-interface OfflineQueuedCheckIn {
-  id: string
-  employeeCode: string
-  checkInTime: string
-  latitude: number | null
-  longitude: number | null
-  confidenceScore: number | null
-  status: 'OFFLINE_QUEUED'
-  isOfflineSync: true
-}
-
-function readOfflineQueue(): OfflineQueuedCheckIn[] {
-  try {
-    const raw = localStorage.getItem(OFFLINE_QUEUE_KEY)
-    if (!raw) return []
-    const parsed = JSON.parse(raw)
-    return Array.isArray(parsed) ? parsed : []
-  } catch {
-    return []
-  }
-}
-
-function writeOfflineQueue(items: OfflineQueuedCheckIn[]) {
-  try {
-    localStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(items))
-  } catch (err) {
-    console.error('Failed to save offline queue:', err)
-  }
-}
-
-function readStoredUser(): User | null {
-  try {
-    const raw = localStorage.getItem(AUTH_USER_KEY)
-    if (!raw) return null
-    return JSON.parse(raw) as User
-  } catch {
-    return null
-  }
-}
+import { type ChangeEvent, type FormEvent, useCallback, useEffect, useState } from 'react'
+import { AddEmployeeForm } from './components/AddEmployeeForm'
+import { AttendanceHeader } from './components/AttendanceHeader'
+import { AttendanceLogsTable } from './components/AttendanceLogsTable'
+import { EmployeesTable } from './components/EmployeesTable'
+import { LoginForm } from './components/LoginForm'
+import type {
+  AttendanceRecord,
+  OfflineQueuedCheckIn,
+  User,
+  UserRole,
+  WorkMode,
+} from './types/attendance'
+import {
+  captureDeviceLocation,
+  formatCoordKey,
+  formatLocationStatus,
+  geocodeCache,
+  reverseGeocodeCoords,
+} from './utils/location'
+import {
+  clearAuthSession,
+  readOfflineQueue,
+  readStoredToken,
+  readStoredUser,
+  writeAuthSession,
+  writeOfflineQueue,
+} from './utils/storage'
 
 export function App() {
-  const [token, setToken] = useState<string | null>(() =>
-    localStorage.getItem(AUTH_TOKEN_KEY)
-  )
+  const [token, setToken] = useState<string | null>(() => readStoredToken())
   const [currentUser, setCurrentUser] = useState<User | null>(() =>
     readStoredUser()
   )
@@ -86,9 +39,14 @@ export function App() {
 
   const [users, setUsers] = useState<User[]>([])
   const [logs, setLogs] = useState<AttendanceRecord[]>([])
+  const [resolvedAddresses, setResolvedAddresses] = useState<Record<string, string>>(
+    {}
+  )
   const [selectedCode, setSelectedCode] = useState(
     () => readStoredUser()?.employeeCode || 'EMP001'
   )
+  const [workMode, setWorkMode] = useState<WorkMode>('REMOTE')
+  const [locationLabel, setLocationLabel] = useState('')
   const [statusMessage, setStatusMessage] = useState('')
   const [loading, setLoading] = useState(false)
   const [selectedFile, setSelectedFile] = useState<File | null>(null)
@@ -99,7 +57,7 @@ export function App() {
   const [fullName, setFullName] = useState('')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('Employee123')
-  const [role, setRole] = useState<'EMPLOYEE' | 'ADMIN'>('EMPLOYEE')
+  const [role, setRole] = useState<UserRole>('EMPLOYEE')
   const [enrollingFace, setEnrollingFace] = useState(false)
 
   const [offlineQueue, setOfflineQueue] = useState<OfflineQueuedCheckIn[]>(() =>
@@ -113,12 +71,12 @@ export function App() {
     : currentUser?.employeeCode || selectedCode
 
   const handleLogout = useCallback(() => {
-    localStorage.removeItem(AUTH_TOKEN_KEY)
-    localStorage.removeItem(AUTH_USER_KEY)
+    clearAuthSession()
     setToken(null)
     setCurrentUser(null)
     setUsers([])
     setLogs([])
+    setResolvedAddresses({})
     setStatusMessage('')
   }, [])
 
@@ -137,16 +95,59 @@ export function App() {
     [token, handleLogout]
   )
 
-  function enqueueOfflineCheckIn(
+  useEffect(() => {
+    if (!isAdmin || logs.length === 0) return
+
+    let active = true
+    const uniqueCoords = new Map<string, { lat: number; lng: number }>()
+
+    for (const log of logs) {
+      if (typeof log.latitude === 'number' && typeof log.longitude === 'number') {
+        const key = formatCoordKey(log.latitude, log.longitude)
+        if (!uniqueCoords.has(key) && !geocodeCache.has(key)) {
+          uniqueCoords.set(key, { lat: log.latitude, lng: log.longitude })
+        } else if (geocodeCache.has(key) && !resolvedAddresses[key]) {
+          setResolvedAddresses((prev) => ({
+            ...prev,
+            [key]: geocodeCache.get(key)!,
+          }))
+        }
+      }
+    }
+
+    if (uniqueCoords.size === 0) return
+
+    void (async () => {
+      const entries = Array.from(uniqueCoords.entries())
+      for (const [key, { lat, lng }] of entries) {
+        const address = await reverseGeocodeCoords(lat, lng)
+        if (!active) return
+        if (address) {
+          setResolvedAddresses((prev) => ({ ...prev, [key]: address }))
+        }
+      }
+    })()
+
+    return () => {
+      active = false
+    }
+  }, [isAdmin, logs, resolvedAddresses])
+
+  async function enqueueOfflineCheckIn(
     code: string,
     confidenceScore: number | null = null
   ) {
+    const coords = await captureDeviceLocation()
+    const cleanLabel = locationLabel.trim() || null
+
     const item: OfflineQueuedCheckIn = {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       employeeCode: code,
+      workMode,
       checkInTime: new Date().toISOString(),
-      latitude: 6.7951,
-      longitude: 79.9009,
+      latitude: coords.latitude,
+      longitude: coords.longitude,
+      locationLabel: cleanLabel,
       confidenceScore,
       status: 'OFFLINE_QUEUED',
       isOfflineSync: true,
@@ -156,7 +157,7 @@ export function App() {
       const next = [...prev, item]
       writeOfflineQueue(next)
       setStatusMessage(
-        `Offline: queued check-in for ${code} (${next.length} pending sync).`
+        `Offline: queued ${workMode} check-in for ${code} (${next.length} pending sync).`
       )
       return next
     })
@@ -211,9 +212,11 @@ export function App() {
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
                 employeeCode: item.employeeCode,
+                workMode: item.workMode ?? 'REMOTE',
                 checkInTime: item.checkInTime,
                 latitude: item.latitude,
                 longitude: item.longitude,
+                locationLabel: item.locationLabel ?? null,
                 confidenceScore: item.confidenceScore,
                 status: 'OFFLINE_QUEUED',
                 isOfflineSync: true,
@@ -273,8 +276,7 @@ export function App() {
         return
       }
 
-      localStorage.setItem(AUTH_TOKEN_KEY, data.token)
-      localStorage.setItem(AUTH_USER_KEY, JSON.stringify(data.user))
+      writeAuthSession(data.token, data.user)
       setToken(data.token)
       setCurrentUser(data.user)
       setSelectedCode(data.user.employeeCode)
@@ -293,16 +295,28 @@ export function App() {
     }
 
     if (!navigator.onLine) {
-      enqueueOfflineCheckIn(activeEmployeeCode)
+      await enqueueOfflineCheckIn(activeEmployeeCode)
       return
     }
 
-    setStatusMessage('Verifying image with AI service...')
+    setStatusMessage('Capturing GPS location & verifying face...')
     try {
+      const coords = await captureDeviceLocation()
+      const cleanLabel = locationLabel.trim()
+
       const formData = new FormData()
       formData.append('employeeCode', activeEmployeeCode)
-      formData.append('latitude', '6.7951')
-      formData.append('longitude', '79.9009')
+      formData.append('workMode', workMode)
+      if (
+        typeof coords.latitude === 'number' &&
+        typeof coords.longitude === 'number'
+      ) {
+        formData.append('latitude', String(coords.latitude))
+        formData.append('longitude', String(coords.longitude))
+      }
+      if (cleanLabel) {
+        formData.append('locationLabel', cleanLabel)
+      }
       formData.append('image', selectedFile)
 
       const res = await authFetch('/api/attendance/verify-check-in', {
@@ -318,30 +332,38 @@ export function App() {
 
       const score = result.data?.confidenceScore ?? '—'
       const logStatus = result.data?.status ?? 'REVIEW'
+      const gpsNote = formatLocationStatus(coords)
       setStatusMessage(
-        `AI Check-In saved (${logStatus}, confidence: ${score}) for ${activeEmployeeCode}.`
+        isAdmin
+          ? `AI Check-In saved (${logStatus}, ${workMode}, ${gpsNote}, confidence: ${score}) for ${activeEmployeeCode}.`
+          : `AI Check-In saved (${logStatus}, ${workMode}, confidence: ${score}) for ${activeEmployeeCode}.`
       )
       await loadDashboardData()
     } catch {
-      enqueueOfflineCheckIn(activeEmployeeCode)
+      await enqueueOfflineCheckIn(activeEmployeeCode)
     }
   }
 
   async function handleTestCheckIn() {
     if (!navigator.onLine) {
-      enqueueOfflineCheckIn(activeEmployeeCode, 0.96)
+      await enqueueOfflineCheckIn(activeEmployeeCode, 0.96)
       return
     }
 
-    setStatusMessage('Recording check-in...')
+    setStatusMessage('Capturing GPS location & recording check-in...')
     try {
+      const coords = await captureDeviceLocation()
+      const cleanLabel = locationLabel.trim() || null
+
       const res = await authFetch('/api/attendance/check-in', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           employeeCode: activeEmployeeCode,
-          latitude: 6.7951,
-          longitude: 79.9009,
+          workMode,
+          latitude: coords.latitude,
+          longitude: coords.longitude,
+          locationLabel: cleanLabel,
           confidenceScore: 0.96,
           status: 'VERIFIED',
         }),
@@ -351,10 +373,15 @@ export function App() {
         setStatusMessage(data.message || 'Check-in failed.')
         return
       }
-      setStatusMessage(`Check-in recorded for ${activeEmployeeCode}.`)
+      const gpsNote = formatLocationStatus(coords)
+      setStatusMessage(
+        isAdmin
+          ? `${workMode} check-in recorded for ${activeEmployeeCode} (${gpsNote}).`
+          : `${workMode} check-in recorded for ${activeEmployeeCode}.`
+      )
       await loadDashboardData()
     } catch {
-      enqueueOfflineCheckIn(activeEmployeeCode, 0.96)
+      await enqueueOfflineCheckIn(activeEmployeeCode, 0.96)
     }
   }
 
@@ -424,7 +451,7 @@ export function App() {
     }
   }
 
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileChange = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0] || null
     setSelectedFile(file)
     if (file) {
@@ -505,206 +532,54 @@ export function App() {
 
   if (!token || !currentUser) {
     return (
-      <div className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-6">
-        <form
-          onSubmit={handleLogin}
-          className="w-full max-w-md rounded-2xl bg-slate-900 border border-slate-800 p-6 space-y-4"
-        >
-          <div>
-            <h1 className="text-2xl font-bold tracking-tight">BioLogix</h1>
-            <p className="text-sm text-slate-400">
-              Sign in with your email or employee code
-            </p>
-          </div>
-
-          {authError && (
-            <div className="rounded-lg bg-rose-500/15 border border-rose-500/40 px-3 py-2 text-sm text-rose-300">
-              {authError}
-            </div>
-          )}
-
-          <div className="space-y-1">
-            <label className="text-xs font-medium text-slate-400">
-              Email or Employee Code
-            </label>
-            <input
-              type="text"
-              placeholder="EMP001 or admin@biologix.com"
-              value={loginIdentifier}
-              onChange={(e) => setLoginIdentifier(e.target.value)}
-              className="w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-sm"
-            />
-          </div>
-
-          <div className="space-y-1">
-            <label className="text-xs font-medium text-slate-400">
-              Password
-            </label>
-            <input
-              type="password"
-              placeholder="••••••••"
-              value={loginPassword}
-              onChange={(e) => setLoginPassword(e.target.value)}
-              className="w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-sm"
-            />
-          </div>
-
-          <button
-            type="submit"
-            disabled={loggingIn}
-            className="w-full rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold py-2.5 text-sm disabled:opacity-50 cursor-pointer"
-          >
-            {loggingIn ? 'Signing in...' : 'Sign In'}
-          </button>
-        </form>
-      </div>
+      <LoginForm
+        loginIdentifier={loginIdentifier}
+        loginPassword={loginPassword}
+        loggingIn={loggingIn}
+        authError={authError}
+        onIdentifierChange={setLoginIdentifier}
+        onPasswordChange={setLoginPassword}
+        onSubmit={handleLogin}
+      />
     )
   }
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 p-6">
-      <div className="max-w-5xl mx-auto space-y-6">
-        <header className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 pb-4">
-          <div>
-            <div className="flex items-center gap-2">
-              <h1 className="text-2xl font-bold tracking-tight">BioLogix</h1>
-              <span
-                className={`rounded px-2 py-0.5 text-xs font-semibold ${isAdmin
-                    ? 'bg-purple-500/20 text-purple-300'
-                    : 'bg-sky-500/20 text-sky-300'
-                  }`}
-              >
-                {currentUser.role}
-              </span>
-            </div>
-            <p className="text-sm text-slate-400">
-              Signed in as {currentUser.fullName} ({currentUser.employeeCode})
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            {isAdmin ? (
-              <select
-                value={selectedCode}
-                onChange={(e) => setSelectedCode(e.target.value)}
-                className="rounded-lg bg-slate-900 border border-slate-700 px-3 py-2 text-sm"
-              >
-                {users.length > 0 ? (
-                  users.map((u) => (
-                    <option key={u.id} value={u.employeeCode}>
-                      {u.employeeCode} — {u.fullName}
-                    </option>
-                  ))
-                ) : (
-                  <option value={currentUser.employeeCode}>
-                    {currentUser.employeeCode}
-                  </option>
-                )}
-              </select>
-            ) : (
-              <span className="rounded-lg bg-slate-900 border border-slate-800 px-3 py-2 text-sm font-mono text-emerald-400">
-                {currentUser.employeeCode}
-              </span>
-            )}
-
-            <input
-              type="file"
-              accept="image/*"
-              onChange={handleFileChange}
-              className="text-xs text-slate-300 file:mr-2 file:rounded-lg file:border-0 file:bg-slate-800 file:px-3 file:py-2 file:text-xs file:font-semibold file:text-slate-100 hover:file:bg-slate-700 cursor-pointer"
-            />
-
-            <button
-              type="button"
-              onClick={handleAiCheckIn}
-              className="rounded-lg bg-sky-400 hover:bg-sky-300 text-slate-950 font-semibold px-4 py-2 text-sm cursor-pointer"
-            >
-              AI Verify Check-In
-            </button>
-
-            {isAdmin && (
-              <button
-                type="button"
-                onClick={handleEnrollFace}
-                disabled={enrollingFace}
-                className="rounded-lg bg-purple-600 px-4 py-2 text-sm font-medium text-white hover:bg-purple-500 disabled:opacity-50 cursor-pointer"
-              >
-                {enrollingFace ? 'Enrolling...' : 'Enroll Face'}
-              </button>
-            )}
-
-            <button
-              type="button"
-              onClick={handleTestCheckIn}
-              className="rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold px-4 py-2 text-sm cursor-pointer"
-            >
-              Test Check-In
-            </button>
-
-            {offlineQueue.length > 0 && (
-              <button
-                type="button"
-                onClick={() => void syncOfflineQueue()}
-                disabled={syncingQueue}
-                className="rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-semibold px-4 py-2 text-sm disabled:opacity-50 cursor-pointer"
-              >
-                {syncingQueue
-                  ? 'Syncing...'
-                  : `Sync Offline (${offlineQueue.length})`}
-              </button>
-            )}
-
-            <button
-              type="button"
-              onClick={handleCheckOut}
-              className="rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-semibold px-4 py-2 text-sm cursor-pointer"
-            >
-              Check-Out
-            </button>
-
-            {isAdmin && (
-              <button
-                type="button"
-                onClick={() => setShowAddUser((prev) => !prev)}
-                className="rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 font-semibold px-3.5 py-2 text-sm cursor-pointer"
-              >
-                {showAddUser ? 'Close Form' : '+ Add Employee'}
-              </button>
-            )}
-
-            <WebcamCapture
-              onPhotoCaptured={(file, previewUrl) => {
-                setSelectedFile(file)
-                setPhotoPreview(previewUrl)
-                setStatusMessage(
-                  'Webcam photo captured. Click "AI Verify Check-In" to submit.'
-                )
-              }}
-              onCameraError={(msg) => setStatusMessage(msg)}
-            />
-
-            <button
-              type="button"
-              onClick={handleLogout}
-              className="rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 font-medium px-3 py-2 text-sm cursor-pointer"
-            >
-              Logout
-            </button>
-
-            {photoPreview && (
-              <div className="mt-2 flex items-center gap-3">
-                <img
-                  src={photoPreview}
-                  alt="Selected check-in preview"
-                  className="h-20 w-20 rounded-lg border border-slate-700 object-cover"
-                />
-                <span className="text-xs text-slate-400">
-                  {selectedFile?.name} ready for AI verification
-                </span>
-              </div>
-            )}
-          </div>
-        </header>
+      <div className="max-w-6xl mx-auto space-y-6">
+        <AttendanceHeader
+          currentUser={currentUser}
+          isAdmin={isAdmin}
+          users={users}
+          selectedCode={selectedCode}
+          workMode={workMode}
+          locationLabel={locationLabel}
+          enrollingFace={enrollingFace}
+          offlineQueueCount={offlineQueue.length}
+          syncingQueue={syncingQueue}
+          showAddUser={showAddUser}
+          selectedFile={selectedFile}
+          photoPreview={photoPreview}
+          onSelectedCodeChange={setSelectedCode}
+          onWorkModeChange={setWorkMode}
+          onLocationLabelChange={setLocationLabel}
+          onFileChange={handleFileChange}
+          onAiCheckIn={handleAiCheckIn}
+          onEnrollFace={handleEnrollFace}
+          onTestCheckIn={handleTestCheckIn}
+          onSyncOffline={() => void syncOfflineQueue()}
+          onCheckOut={handleCheckOut}
+          onToggleAddUser={() => setShowAddUser((prev) => !prev)}
+          onPhotoCaptured={(file, previewUrl) => {
+            setSelectedFile(file)
+            setPhotoPreview(previewUrl)
+            setStatusMessage(
+              'Webcam photo captured. Click "AI Verify Check-In" to submit.'
+            )
+          }}
+          onCameraError={setStatusMessage}
+          onLogout={handleLogout}
+        />
 
         {statusMessage && (
           <div className="rounded-lg bg-slate-900 border border-slate-800 px-4 py-2.5 text-sm text-emerald-300">
@@ -713,167 +588,29 @@ export function App() {
         )}
 
         {isAdmin && showAddUser && (
-          <form
+          <AddEmployeeForm
+            employeeCode={employeeCode}
+            fullName={fullName}
+            email={email}
+            password={password}
+            role={role}
+            onEmployeeCodeChange={setEmployeeCode}
+            onFullNameChange={setFullName}
+            onEmailChange={setEmail}
+            onPasswordChange={setPassword}
+            onRoleChange={setRole}
             onSubmit={handleCreateUser}
-            className="rounded-xl bg-slate-900 border border-slate-800 p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3"
-          >
-            <input
-              type="text"
-              placeholder="Code (e.g. EMP002)"
-              value={employeeCode}
-              onChange={(e) => setEmployeeCode(e.target.value)}
-              className="rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-sm"
-            />
-            <input
-              type="text"
-              placeholder="Full Name"
-              value={fullName}
-              onChange={(e) => setFullName(e.target.value)}
-              className="rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-sm"
-            />
-            <input
-              type="email"
-              placeholder="Email"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              className="rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-sm"
-            />
-            <input
-              type="password"
-              placeholder="Password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              className="rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-sm"
-            />
-            <select
-              value={role}
-              onChange={(e) =>
-                setRole(e.target.value === 'ADMIN' ? 'ADMIN' : 'EMPLOYEE')
-              }
-              className="rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-sm"
-            >
-              <option value="EMPLOYEE">EMPLOYEE</option>
-              <option value="ADMIN">ADMIN</option>
-            </select>
-            <button
-              type="submit"
-              className="rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold px-4 py-2 text-sm cursor-pointer"
-            >
-              Save Employee
-            </button>
-          </form>
+          />
         )}
 
-        {isAdmin && (
-          <section className="rounded-xl bg-slate-900 border border-slate-800 p-4">
-            <h2 className="text-base font-semibold mb-3">
-              Employees ({users.length})
-            </h2>
-            {loading ? (
-              <p className="text-sm text-slate-400">Loading...</p>
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-sm">
-                  <thead className="text-slate-400 border-b border-slate-800">
-                    <tr>
-                      <th className="py-2 pr-4">Code</th>
-                      <th className="py-2 pr-4">Name</th>
-                      <th className="py-2 pr-4">Email</th>
-                      <th className="py-2 pr-4">Role</th>
-                      <th className="py-2">Biometrics</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-800">
-                    {users.map((u) => (
-                      <tr key={u.id}>
-                        <td className="py-2 pr-4 font-mono text-emerald-400">
-                          {u.employeeCode}
-                        </td>
-                        <td className="py-2 pr-4">{u.fullName}</td>
-                        <td className="py-2 pr-4 text-slate-300">{u.email}</td>
-                        <td className="py-2 pr-4">{u.role}</td>
-                        <td className="py-2">
-                          {u.biometricHash ? (
-                            <span className="rounded bg-emerald-500/20 px-2 py-1 text-xs font-medium text-emerald-400">
-                              Enrolled
-                            </span>
-                          ) : (
-                            <span className="rounded bg-slate-700/60 px-2 py-1 text-xs font-medium text-slate-400">
-                              Not Enrolled
-                            </span>
-                          )}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </section>
-        )}
+        {isAdmin && <EmployeesTable users={users} loading={loading} />}
 
-        <section className="rounded-xl bg-slate-900 border border-slate-800 p-4">
-          <h2 className="text-base font-semibold mb-3">
-            {isAdmin
-              ? `Attendance Logs (${logs.length})`
-              : `My Attendance Logs (${logs.length})`}
-          </h2>
-          {loading ? (
-            <p className="text-sm text-slate-400">Loading...</p>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-sm">
-                <thead className="text-slate-400 border-b border-slate-800">
-                  <tr>
-                    <th className="py-2 pr-4">Employee</th>
-                    <th className="py-2 pr-4">Status</th>
-                    <th className="py-2 pr-4">Confidence</th>
-                    <th className="py-2 pr-4">Check-In Time</th>
-                    <th className="py-2 pr-4">Check-Out Time</th>
-                    <th className="py-2 pr-4">Hours</th>
-                    <th className="py-2">Offline</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-800">
-                  {logs.map((log) => (
-                    <tr key={log.id}>
-                      <td className="py-2 pr-4">
-                        {log.user?.employeeCode ?? log.userId} —{' '}
-                        {log.user?.fullName ?? 'Employee'}
-                      </td>
-                      <td className="py-2 pr-4 text-emerald-400">{log.status}</td>
-                      <td className="py-2 pr-4">
-                        {log.confidenceScore ?? '—'}
-                      </td>
-                      <td className="py-2 pr-4 text-slate-300">
-                        {new Date(log.checkInTime).toLocaleString()}
-                      </td>
-                      <td className="py-2 pr-4 text-slate-300">
-                        {log.checkOutTime
-                          ? new Date(log.checkOutTime).toLocaleString()
-                          : 'Active'}
-                      </td>
-                      <td className="py-2 pr-4 text-amber-300">
-                        {log.totalHours !== null && log.totalHours !== undefined
-                          ? `${log.totalHours} hrs`
-                          : '—'}
-                      </td>
-                      <td className="py-2">
-                        {log.isOfflineSync ? (
-                          <span className="rounded bg-amber-500/20 px-2 py-1 text-xs font-medium text-amber-300">
-                            Synced
-                          </span>
-                        ) : (
-                          <span className="text-xs text-slate-500">—</span>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </section>
+        <AttendanceLogsTable
+          logs={logs}
+          isAdmin={isAdmin}
+          loading={loading}
+          resolvedAddresses={resolvedAddresses}
+        />
       </div>
     </div>
   )
