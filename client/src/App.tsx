@@ -2,6 +2,8 @@ import { type ChangeEvent, type FormEvent, useCallback, useEffect, useState } fr
 import { AddEmployeeForm } from './components/AddEmployeeForm'
 import { AttendanceHeader } from './components/AttendanceHeader'
 import { AttendanceLogsTable } from './components/AttendanceLogsTable'
+import { ConfirmLogoutModal } from './components/ConfirmLogoutModal'
+import { DashboardStats } from './components/DashboardStats'
 import { EmployeesTable } from './components/EmployeesTable'
 import { LoginForm } from './components/LoginForm'
 import type {
@@ -36,6 +38,7 @@ export function App() {
   const [loginPassword, setLoginPassword] = useState('')
   const [loggingIn, setLoggingIn] = useState(false)
   const [authError, setAuthError] = useState('')
+  const [confirmLogoutOpen, setConfirmLogoutOpen] = useState(false)
 
   const [users, setUsers] = useState<User[]>([])
   const [logs, setLogs] = useState<AttendanceRecord[]>([])
@@ -72,6 +75,7 @@ export function App() {
 
   const handleLogout = useCallback(() => {
     clearAuthSession()
+    setConfirmLogoutOpen(false)
     setToken(null)
     setCurrentUser(null)
     setUsers([])
@@ -578,14 +582,24 @@ export function App() {
             )
           }}
           onCameraError={setStatusMessage}
-          onLogout={handleLogout}
+          onLogout={() => setConfirmLogoutOpen(true)}
         />
 
         {statusMessage && (
-          <div className="rounded-lg bg-slate-900 border border-slate-800 px-4 py-2.5 text-sm text-emerald-300">
+          <div
+            role="status"
+            className="rounded-xl bg-slate-900/90 border border-slate-800 px-4 py-3 text-sm text-emerald-300"
+          >
             {statusMessage}
           </div>
         )}
+
+        <DashboardStats
+          logs={logs}
+          users={users}
+          offlineQueueCount={offlineQueue.length}
+          isAdmin={isAdmin}
+        />
 
         {isAdmin && showAddUser && (
           <AddEmployeeForm
@@ -612,6 +626,12 @@ export function App() {
           resolvedAddresses={resolvedAddresses}
         />
       </div>
+
+      <ConfirmLogoutModal
+        open={confirmLogoutOpen}
+        onCancel={() => setConfirmLogoutOpen(false)}
+        onConfirm={handleLogout}
+      />
     </div>
   )
 }
