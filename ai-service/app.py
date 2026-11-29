@@ -5,12 +5,23 @@ import cv2
 from flask import Flask, jsonify, request
 import numpy as np
 
+try:
+    from deepface import DeepFace
+
+    DEEPFACE_AVAILABLE = True
+except ImportError:
+    DEEPFACE_AVAILABLE = False
+
 
 app = Flask(__name__)
 
 BASE_DIR = Path(__file__).resolve().parent
 PROTOTXT_PATH = BASE_DIR / "models" / "deploy.prototxt"
 MODEL_PATH = BASE_DIR / "models" / "res10_300x300_ssd_iter_140000.caffemodel"
+
+FACE_MATCH_THRESHOLD = 0.65
+EMBEDDING_MODEL = "Facenet512"
+ANTI_SPOOFING_ENABLED = True
 
 face_net = None
 if PROTOTXT_PATH.exists() and MODEL_PATH.exists():
@@ -49,32 +60,81 @@ def detect_faces_dnn(image: np.ndarray, min_confidence: float = 0.5):
     return faces
 
 
+def check_face_liveness(face_crop: np.ndarray):
+    """Returns (is_live: bool, error_message: str | None)."""
+    if not ANTI_SPOOFING_ENABLED:
+        return True, None
+
+    try:
+        extracted = DeepFace.extract_faces(
+            img_path=face_crop,
+            detector_backend="skip",
+            enforce_detection=False,
+            anti_spoofing=True,
+        )
+    except ValueError as exc:
+        msg = str(exc)
+        if "spoof" in msg.lower():
+            return False, "Spoof detected: please use a live face rather than a screen or photo"
+        return False, f"Liveness check failed: {msg}"
+    except Exception as exc:
+        return False, f"Liveness check error: {exc}"
+
+    if not extracted:
+        return False, "Liveness check returned no face region"
+
+    first_face = extracted[0]
+    if first_face.get("is_real") is not True:
+        return False, "Spoof detected: please use a live face rather than a screen or photo"
+
+    return True, None
+
+
 def extract_face_embedding(img_bgr: np.ndarray):
     if face_net is None:
-        return None
+        return None, "Face detection DNN model is not loaded on AI service", False
+
+    if not DEEPFACE_AVAILABLE:
+        return None, "DeepFace is not installed. Run: pip install deepface tf-keras", False
 
     faces = detect_faces_dnn(img_bgr, min_confidence=0.5)
     if not faces:
-        return None
+        return None, "No face detected in image", False
 
     best_face = max(faces, key=lambda f: f["confidence"])
     box = best_face["box"]
     face_crop = img_bgr[box["y1"] : box["y2"], box["x1"] : box["x2"]]
     if face_crop.size == 0:
-        return None
+        return None, "Invalid face crop dimensions", False
 
-    gray = cv2.cvtColor(face_crop, cv2.COLOR_BGR2GRAY)
-    resized = cv2.resize(gray, (32, 32)).astype(np.float32).flatten()
+    is_live, spoof_err = check_face_liveness(face_crop)
+    if not is_live:
+        return None, spoof_err or "Spoof detected", True
 
-    norm = float(np.linalg.norm(resized))
+    try:
+        reps = DeepFace.represent(
+            img_path=face_crop,
+            model_name=EMBEDDING_MODEL,
+            detector_backend="skip",
+            enforce_detection=False,
+        )
+    except Exception as exc:
+        return None, f"Failed to extract face embedding: {exc}", False
+
+    if not reps or "embedding" not in reps[0]:
+        return None, "Empty embedding returned by model", False
+
+    raw_vec = [float(v) for v in reps[0]["embedding"]]
+    norm = math.sqrt(sum(v * v for v in raw_vec))
     if norm == 0.0:
-        return None
+        return None, "Zero-norm embedding vector", False
 
-    normalized = (resized / norm).tolist()
+    normalized = [round(v / norm, 6) for v in raw_vec]
     return {
-        "embedding": [round(float(v), 6) for v in normalized],
+        "embedding": normalized,
         "detectionConfidence": best_face["confidence"],
-    }
+        "isReal": True,
+    }, None, False
 
 
 def cosine_similarity(vec_a, vec_b):
@@ -113,6 +173,9 @@ def health():
             "status": "ok",
             "service": "biologix-ai-service",
             "dnnModelLoaded": face_net is not None,
+            "deepfaceAvailable": DEEPFACE_AVAILABLE,
+            "embeddingModel": EMBEDDING_MODEL,
+            "antiSpoofingEnabled": ANTI_SPOOFING_ENABLED,
         }
     )
 
@@ -155,7 +218,26 @@ def verify_face():
             422,
         )
 
-    best_conf = max(f["confidence"] for f in faces)
+    best_face = max(faces, key=lambda f: f["confidence"])
+    box = best_face["box"]
+    face_crop = image[box["y1"] : box["y2"], box["x1"] : box["x2"]]
+    is_live, spoof_err = check_face_liveness(face_crop)
+    if not is_live:
+        return (
+            jsonify(
+                {
+                    "status": "error",
+                    "faceDetected": True,
+                    "isReal": False,
+                    "confidenceScore": 0.0,
+                    "suggestedStatus": "REJECTED",
+                    "message": spoof_err or "Spoof detected",
+                }
+            ),
+            422,
+        )
+
+    best_conf = best_face["confidence"]
     confidence_score = round(best_conf, 2)
     suggested_status = "VERIFIED" if confidence_score >= 0.75 else "REVIEW"
 
@@ -164,6 +246,7 @@ def verify_face():
             "status": "ok",
             "detector": "opencv-dnn-ssd",
             "faceDetected": True,
+            "isReal": True,
             "facesCount": len(faces),
             "faces": faces,
             "dimensions": {"width": int(width), "height": int(height)},
@@ -192,21 +275,24 @@ def extract_embedding_route():
             503,
         )
 
-    result = extract_face_embedding(img_bgr)
-    if result is None:
+    result, extract_err, is_spoof = extract_face_embedding(img_bgr)
+    if extract_err is not None:
+        status_code = 422 if ("No face detected" in extract_err or is_spoof) else 500
         return (
             jsonify(
                 {
                     "status": "error",
-                    "message": "No face detected in image",
+                    "isReal": False if is_spoof else None,
+                    "message": extract_err,
                 }
             ),
-            422,
+            status_code,
         )
 
     return jsonify(
         {
             "status": "ok",
+            "isReal": True,
             "embedding": result["embedding"],
             "detectionConfidence": result["detectionConfidence"],
         }
@@ -247,30 +333,32 @@ def match_face_route():
             400,
         )
 
-    current = extract_face_embedding(img_bgr)
-    if current is None:
+    current, extract_err, is_spoof = extract_face_embedding(img_bgr)
+    if extract_err is not None:
+        is_no_face = "No face detected" in extract_err
         return (
             jsonify(
                 {
                     "status": "error",
-                    "faceDetected": False,
+                    "faceDetected": not is_no_face,
+                    "isReal": False if is_spoof else None,
                     "matched": False,
                     "similarityScore": 0.0,
                     "suggestedStatus": "REJECTED",
-                    "message": "No face detected in check-in image",
+                    "message": extract_err,
                 }
             ),
-            422,
+            422 if (is_no_face or is_spoof) else 500,
         )
 
     similarity = cosine_similarity(current["embedding"], ref_embedding)
-    threshold = 0.75
-    matched = similarity >= threshold
+    matched = similarity >= FACE_MATCH_THRESHOLD
 
     return jsonify(
         {
             "status": "ok",
             "faceDetected": True,
+            "isReal": True,
             "matched": matched,
             "similarityScore": round(similarity, 4),
             "detectionConfidence": current["detectionConfidence"],

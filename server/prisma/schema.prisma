@@ -22,6 +22,11 @@ enum AttendanceStatus {
   OFFLINE_QUEUED
 }
 
+enum WorkMode {
+  REMOTE
+  OFFICE
+}
+
 model User {
   id                  String          @id @default(uuid())
   employeeCode        String          @unique
@@ -44,8 +49,10 @@ model AttendanceLog {
   checkOutTime    DateTime?
   totalHours      Float?
   syncedAt        DateTime?        // Populated when offline check-ins sync later
+  workMode        WorkMode         @default(REMOTE)
   latitude        Float?
   longitude       Float?
+  locationLabel   String?
   confidenceScore Float?
   status          AttendanceStatus @default(VERIFIED)
   isOfflineSync   Boolean          @default(false)
