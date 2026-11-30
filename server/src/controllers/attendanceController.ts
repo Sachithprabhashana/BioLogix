@@ -1,6 +1,16 @@
 import { Request, Response } from "express";
 import { prisma } from "../config/prisma";
 
+interface AuthUserPayload {
+    id?: string;
+    role?: string;
+    employeeCode?: string;
+}
+
+type AuthenticatedRequest = Request & {
+    user?: AuthUserPayload;
+};
+
 interface MatchFaceResponse {
     status?: string;
     faceDetected?: boolean;
@@ -33,8 +43,19 @@ function parseLocationLabel(rawLabel: unknown): string | null {
     return null;
 }
 
-// POST /api/attendance/check-in - Record an employee attendance log
-export const checkIn = async (req: Request, res: Response): Promise<void> => {
+async function hasActiveShift(userId: string): Promise<boolean> {
+    const openLog = await prisma.attendanceLog.findFirst({
+        where: {
+            userId,
+            checkOutTime: null,
+        },
+        select: { id: true },
+    });
+    return Boolean(openLog);
+}
+
+// POST /api/attendance/check-in - Record an employee attendance log (offline sync or admin override)
+export const checkIn = async (req: AuthenticatedRequest, res: Response): Promise<void> => {
     try {
         const {
             employeeCode,
@@ -48,6 +69,9 @@ export const checkIn = async (req: Request, res: Response): Promise<void> => {
             isOfflineSync,
             checkInTime,
         } = req.body;
+
+        const actorRole = req.user?.role?.toUpperCase();
+        const isAdmin = actorRole === "ADMIN";
 
         if (!employeeCode && !userId) {
             res.status(400).json({
@@ -69,8 +93,42 @@ export const checkIn = async (req: Request, res: Response): Promise<void> => {
             return;
         }
 
+        // Regular employees can only check in for themselves via offline sync, not manual/admin overrides
+        if (!isAdmin) {
+            if (req.user?.id && req.user.id !== user.id) {
+                res.status(403).json({
+                    status: "error",
+                    message: "Employees can only record check-ins for their own account.",
+                });
+                return;
+            }
+            if (!isOfflineSync) {
+                res.status(403).json({
+                    status: "error",
+                    message: "Manual check-in overrides require ADMIN privileges. Use live AI check-in.",
+                });
+                return;
+            }
+        }
+
+        const activeShift = await hasActiveShift(user.id);
+        if (activeShift) {
+            res.status(409).json({
+                status: "error",
+                message: `${user.employeeCode} already has an active shift. Check out before starting a new shift.`,
+            });
+            return;
+        }
+
         const validStatuses = ["VERIFIED", "FLAGGED", "OFFLINE_QUEUED"] as const;
-        const resolvedStatus = validStatuses.includes(status) ? status : "VERIFIED";
+        let resolvedStatus: "VERIFIED" | "FLAGGED" | "OFFLINE_QUEUED" = "FLAGGED";
+
+        if (isAdmin && validStatuses.includes(status)) {
+            resolvedStatus = status;
+        } else if (isOfflineSync) {
+            resolvedStatus = "OFFLINE_QUEUED";
+        }
+
         const resolvedWorkMode = parseWorkMode(workMode);
         const resolvedLat = parseCoord(latitude, null);
         const resolvedLng = parseCoord(longitude, null);
@@ -144,7 +202,7 @@ export const getAttendanceLogs = async (_req: Request, res: Response): Promise<v
     }
 };
 
-export async function verifyCheckIn(req: Request, res: Response) {
+export async function verifyCheckIn(req: AuthenticatedRequest, res: Response) {
     try {
         const { employeeCode, workMode, latitude, longitude, locationLabel } = req.body as {
             employeeCode?: string;
@@ -179,6 +237,14 @@ export async function verifyCheckIn(req: Request, res: Response) {
             });
         }
 
+        const activeShift = await hasActiveShift(user.id);
+        if (activeShift) {
+            return res.status(409).json({
+                status: "error",
+                message: `${employeeCode} already has an active check-in. Check out first.`,
+            });
+        }
+
         let confidenceScore = 0;
         let attendanceStatus: "VERIFIED" | "FLAGGED" = "FLAGGED";
         let matchResult: MatchFaceResponse | null = null;
@@ -210,6 +276,14 @@ export async function verifyCheckIn(req: Request, res: Response) {
                 return res.status(422).json({
                     status: "error",
                     message: matchResult.message || "No face detected in check-in image",
+                });
+            }
+
+            if (matchResult.suggestedStatus === "REJECTED") {
+                return res.status(422).json({
+                    status: "error",
+                    message: matchResult.message || "Check-in rejected due to spoof or low match score.",
+                    ai: matchResult,
                 });
             }
 
@@ -365,5 +439,86 @@ export const checkOut = async (req: Request, res: Response): Promise<void> => {
     } catch (error) {
         console.error("Error in checkOut:", error);
         res.status(500).json({ error: "Failed to process check-out" });
+    }
+};
+
+export const reviewAttendanceLog = async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+    try {
+        const actorRole = req.user?.role?.toUpperCase();
+        if (actorRole !== "ADMIN") {
+            res.status(403).json({
+                status: "error",
+                message: "Only ADMIN users can review flagged attendance logs.",
+            });
+            return;
+        }
+
+        const { id } = req.params;
+        const { decision, reviewNote } = req.body as {
+            decision?: "APPROVE" | "REJECT";
+            reviewNote?: string;
+        };
+
+        if (decision !== "APPROVE" && decision !== "REJECT") {
+            res.status(400).json({
+                status: "error",
+                message: "decision must be either APPROVE or REJECT.",
+            });
+            return;
+        }
+
+        const existingLog = await prisma.attendanceLog.findUnique({
+            where: { id },
+        });
+
+        if (!existingLog) {
+            res.status(404).json({
+                status: "error",
+                message: "Attendance log not found.",
+            });
+            return;
+        }
+
+        const nextStatus = decision === "APPROVE" ? "VERIFIED" : "REJECTED";
+        const now = new Date();
+        const shouldCloseOpenShift =
+            decision === "REJECT" && existingLog.checkOutTime === null;
+        const totalHours = shouldCloseOpenShift
+            ? Number(
+                ((now.getTime() - new Date(existingLog.checkInTime).getTime()) / (1000 * 60 * 60)).toFixed(2)
+            )
+            : existingLog.totalHours;
+
+        const updated = await prisma.attendanceLog.update({
+            where: { id },
+            data: {
+                status: nextStatus,
+                ...(shouldCloseOpenShift ? { checkOutTime: now, totalHours } : {}),
+                ...(typeof reviewNote === "string" && reviewNote.trim()
+                    ? { locationLabel: existingLog.locationLabel || reviewNote.trim() }
+                    : {}),
+            },
+            include: {
+                user: {
+                    select: {
+                        id: true,
+                        employeeCode: true,
+                        fullName: true,
+                        role: true,
+                    },
+                },
+            },
+        });
+
+        res.json({
+            status: "ok",
+            data: updated,
+        });
+    } catch (error) {
+        console.error("Error reviewing attendance log:", error);
+        res.status(500).json({
+            status: "error",
+            message: "Failed to review attendance log.",
+        });
     }
 };

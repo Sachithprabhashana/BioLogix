@@ -4,8 +4,10 @@ import { AttendanceHeader } from './components/AttendanceHeader'
 import { AttendanceLogsTable } from './components/AttendanceLogsTable'
 import { ConfirmLogoutModal } from './components/ConfirmLogoutModal'
 import { DashboardStats } from './components/DashboardStats'
+import { EmployeeProfileModal } from './components/EmployeeProfileModal'
 import { EmployeesTable } from './components/EmployeesTable'
 import { LoginForm } from './components/LoginForm'
+import { AttendanceCharts } from './components/AttendanceCharts'
 import type {
   AttendanceRecord,
   OfflineQueuedCheckIn,
@@ -39,6 +41,7 @@ export function App() {
   const [loggingIn, setLoggingIn] = useState(false)
   const [authError, setAuthError] = useState('')
   const [confirmLogoutOpen, setConfirmLogoutOpen] = useState(false)
+  const [selectedProfileUser, setSelectedProfileUser] = useState<User | null>(null)
 
   const [users, setUsers] = useState<User[]>([])
   const [logs, setLogs] = useState<AttendanceRecord[]>([])
@@ -192,7 +195,7 @@ export function App() {
         if (Array.isArray(usersJson.data)) setUsers(usersJson.data)
       }
     } catch {
-      setStatusMessage('Could not reach backend API on port 5000.')
+      setStatusMessage('Could not reach backend API.')
     } finally {
       setLoading(false)
     }
@@ -286,7 +289,7 @@ export function App() {
       setSelectedCode(data.user.employeeCode)
       setLoginPassword('')
     } catch {
-      setAuthError('Could not connect to server on port 5000.')
+      setAuthError('Could not connect to backend server.')
     } finally {
       setLoggingIn(false)
     }
@@ -617,15 +620,36 @@ export function App() {
           />
         )}
 
-        {isAdmin && <EmployeesTable users={users} loading={loading} />}
+        {isAdmin && (
+          <EmployeesTable
+            users={users}
+            loading={loading}
+            onUserUpdated={loadDashboardData}
+            onViewProfile={setSelectedProfileUser}
+          />
+        )}
 
+        <AttendanceCharts logs={logs} />
         <AttendanceLogsTable
           logs={logs}
           isAdmin={isAdmin}
           loading={loading}
           resolvedAddresses={resolvedAddresses}
+          onLogReviewed={loadDashboardData}
         />
       </div>
+
+      <EmployeeProfileModal
+        employee={selectedProfileUser}
+        logs={logs}
+        onClose={() => setSelectedProfileUser(null)}
+        onSelectEmployeeForEnroll={(code) => {
+          setSelectedCode(code)
+          setStatusMessage(
+            `Selected ${code} for face enrollment. Choose a photo or open the webcam, then click Enroll Face.`
+          )
+        }}
+      />
 
       <ConfirmLogoutModal
         open={confirmLogoutOpen}
