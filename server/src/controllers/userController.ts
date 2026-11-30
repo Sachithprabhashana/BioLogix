@@ -2,12 +2,17 @@ import { Request, Response } from "express";
 import crypto from "crypto";
 import bcrypt from "bcryptjs";
 import { prisma } from "../config/prisma";
+import { AuthenticatedRequest } from "../middleware/authMiddleware";
 
 interface ExtractEmbeddingResponse {
     status?: string;
     embedding?: number[];
     detectionConfidence?: number;
     message?: string;
+}
+
+function isAdminUser(req: AuthenticatedRequest): boolean {
+    return req.auth?.role?.toUpperCase() === "ADMIN";
 }
 
 // POST /api/users - Register a new user/employee
@@ -101,6 +106,120 @@ export const getAllUsers = async (_req: Request, res: Response): Promise<void> =
         res.status(500).json({
             status: "error",
             message: "Failed to fetch users.",
+        });
+    }
+};
+
+// PATCH /api/users/:employeeCode/reset-password - Reset a user's password (ADMIN only)
+export const resetUserPassword = async (
+    req: AuthenticatedRequest,
+    res: Response
+): Promise<void> => {
+    try {
+        if (!isAdminUser(req)) {
+            res.status(403).json({
+                status: "error",
+                message: "Only ADMIN users can reset passwords.",
+            });
+            return;
+        }
+
+        const normalizedCode = String(req.params.employeeCode || "")
+            .trim()
+            .toUpperCase();
+        const rawPassword =
+            typeof req.body?.newPassword === "string" && req.body.newPassword.trim().length >= 6
+                ? req.body.newPassword.trim()
+                : "Employee123!";
+
+        const user = await prisma.user.findUnique({
+            where: { employeeCode: normalizedCode },
+        });
+
+        if (!user) {
+            res.status(404).json({
+                status: "error",
+                message: `Employee ${normalizedCode} not found.`,
+            });
+            return;
+        }
+
+        const passwordHash = await bcrypt.hash(rawPassword, 12);
+
+        await prisma.user.update({
+            where: { employeeCode: normalizedCode },
+            data: { passwordHash },
+        });
+
+        res.json({
+            status: "ok",
+            message: `Password reset for ${normalizedCode}.`,
+        });
+    } catch (error) {
+        console.error("Error in resetUserPassword:", error);
+        res.status(500).json({
+            status: "error",
+            message: "Failed to reset user password.",
+        });
+    }
+};
+
+// DELETE /api/users/:employeeCode/biometrics - Clear enrolled face data (ADMIN only)
+export const clearUserBiometrics = async (
+    req: AuthenticatedRequest,
+    res: Response
+): Promise<void> => {
+    try {
+        if (!isAdminUser(req)) {
+            res.status(403).json({
+                status: "error",
+                message: "Only ADMIN users can clear biometric data.",
+            });
+            return;
+        }
+
+        const normalizedCode = String(req.params.employeeCode || "")
+            .trim()
+            .toUpperCase();
+
+        const user = await prisma.user.findUnique({
+            where: { employeeCode: normalizedCode },
+        });
+
+        if (!user) {
+            res.status(404).json({
+                status: "error",
+                message: `Employee ${normalizedCode} not found.`,
+            });
+            return;
+        }
+
+        const updatedUser = await prisma.user.update({
+            where: { employeeCode: normalizedCode },
+            data: {
+                encryptedBiometric: null,
+                biometricHash: null,
+            },
+            select: {
+                id: true,
+                employeeCode: true,
+                fullName: true,
+                email: true,
+                role: true,
+                biometricHash: true,
+            },
+        });
+
+        res.json({
+            status: "ok",
+            message: `Cleared biometric data for ${normalizedCode}.`,
+            user: updatedUser,
+        });
+    } catch (error) {
+        console.error("Error in clearUserBiometrics:", error);
+        res.status(500).json({
+            status: "error",
+            message: "Failed to clear biometric data.",
         });
     }
 };
