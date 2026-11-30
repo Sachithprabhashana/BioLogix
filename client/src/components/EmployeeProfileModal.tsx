@@ -199,8 +199,8 @@ export function EmployeeProfileModal({
                                         <tr key={log.id}>
                                             <td
                                                 className={`py-2 px-3 font-medium ${log.status === 'FLAGGED'
-                                                        ? 'text-amber-300'
-                                                        : 'text-slate-200'
+                                                    ? 'text-amber-300'
+                                                    : 'text-slate-200'
                                                     }`}
                                             >
                                                 {log.status}
